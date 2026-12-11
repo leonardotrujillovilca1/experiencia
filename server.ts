@@ -48,6 +48,53 @@ const GEMINI_FAST_MODELS = parseModelList(process.env.GEMINI_FAST_MODELS, [
   'gemini-4-carbon',
 ]);
 const modelUnavailableUntil = new Map<string, number>();
+let discoveredGeminiModels: string[] = [];
+
+const NON_TEXT_MODEL_PATTERN =
+  /image|banana|tts|embedding|robotics|transcribe|computer-use|live|audio|antigravity|deep-research|aqa/i;
+
+async function refreshAvailableGeminiModels(): Promise<void> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return;
+  try {
+    const found: string[] = [];
+    let pageToken = '';
+    do {
+      const url = new URL('https://generativelanguage.googleapis.com/v1/models');
+      url.searchParams.set('pageSize', '200');
+      if (pageToken) url.searchParams.set('pageToken', pageToken);
+      const resp = await fetch(url, { headers: { 'x-goog-api-key': apiKey } });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json()) as {
+        models?: Array<{ name: string; supportedGenerationMethods?: string[] }>;
+        nextPageToken?: string;
+      };
+      for (const m of data.models ?? []) {
+        const name = m.name.replace(/^models\//, '');
+        if (
+          /^(gemini|gemma)-/.test(name) &&
+          !NON_TEXT_MODEL_PATTERN.test(name) &&
+          m.supportedGenerationMethods?.includes('generateContent')
+        ) {
+          found.push(name);
+        }
+      }
+      pageToken = data.nextPageToken ?? '';
+    } while (pageToken);
+    discoveredGeminiModels = found;
+    console.log(`Modelos Gemini disponibles (${found.length}): ${found.join(', ')}`);
+  } catch (err) {
+    console.warn('No se pudo obtener la lista de modelos Gemini:', err);
+  }
+}
+
+function getGeminiModelChain(role: 'strong' | 'fast'): string[] {
+  const preferred = role === 'strong' ? GEMINI_STRONG_MODELS : GEMINI_FAST_MODELS;
+  const extras = discoveredGeminiModels
+    .filter((m) => !preferred.includes(m))
+    .sort((a, b) => Number(a.startsWith('gemma')) - Number(b.startsWith('gemma')));
+  return [...preferred, ...extras];
+}
 
 function parseRetryDelayMs(msg: string): number | null {
   const delay = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
@@ -82,6 +129,9 @@ function modelSkipDurationMs(msg: string): number | null {
     msg.includes('high demand')
   ) {
     return 30000;
+  }
+  if (msg.includes('INVALID_ARGUMENT') || msg.includes('"code":400')) {
+    return 10 * 60 * 1000;
   }
   return null;
 }
@@ -822,7 +872,7 @@ async function generateContentResilient(
       }
     }
 
-    const chain = model === 'gemini-4-hydrogen' ? GEMINI_STRONG_MODELS : GEMINI_FAST_MODELS;
+    const chain = getGeminiModelChain(model === 'gemini-4-hydrogen' ? 'strong' : 'fast');
     const now = Date.now();
     let candidates = chain.filter((m) => (modelUnavailableUntil.get(m) ?? 0) <= now);
     if (candidates.length === 0) {
@@ -3113,6 +3163,9 @@ INSTRUCCIONES:
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  await refreshAvailableGeminiModels();
+  setInterval(refreshAvailableGeminiModels, 6 * 60 * 60 * 1000).unref();
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
