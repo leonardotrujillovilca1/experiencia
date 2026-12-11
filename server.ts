@@ -14,6 +14,8 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
+const GEMINI_STRONG_MODEL = process.env.GEMINI_STRONG_MODEL || 'gemini-4-hydrogen';
+const GEMINI_FAST_MODEL = process.env.GEMINI_FAST_MODEL || 'gemini-3.5-flash-lite';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -752,7 +754,7 @@ async function generateContentResilient(
     }
 
     return ai.models.generateContent({
-      model,
+      model: model === 'gemini-4-hydrogen' ? GEMINI_STRONG_MODEL : GEMINI_FAST_MODEL,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       contents: params.contents as any,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
