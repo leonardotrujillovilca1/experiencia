@@ -1529,6 +1529,7 @@ REGLAS ESTRICTAS:
      * "paginaPdf" y "folioImpreso": DEBE corresponder **EXCLUSIVAMENTE al CV Documentado** (la página [PAG PDF: X] del archivo del CV donde está escaneado el diploma, título o constancia con membrete y firma). **PROHIBIDO poner la página o folio del Reporte de SUNEDU/MINEDU ni del CUL, y PROHIBIDO poner página 1 si en la página 1 solo hay CV descriptivo sin sustento.**
      * SOLO EL CV TIENE QUE IR EN EL FOLIO: El reporte SUNEDU/MINEDU sirve únicamente para **complementar** la información (por ejemplo, completar las fechas de Egresado, Bachiller y Titulado). Si un grado figura en el CV y también en SUNEDU/MINEDU, genera UN registro con el "paginaPdf" y "folioImpreso" del **CV** (donde está el diploma escaneado) y complementa la descripción con las fechas del reporte SUNEDU/MINEDU.
      * Si el grado solo aparece en el Reporte SUNEDU/MINEDU y NO existe diploma escaneado en el CV, deja "paginaPdf": "" y "folioImpreso": "" (nunca pongas página 1 ni la página del reporte como folio).
+   - UN SOLO REGISTRO: "hallazgosFormacion" debe tener como máximo UN registro: el grado/título documentado que corresponde al requisito del TDR (si hay varios, elige el que cumple el TDR; si varios lo cumplen, el de mayor nivel). No repitas el mismo grado en varias filas.
    - IMPORTANTE: Solo agrega registros en "hallazgosFormacion" cuando encuentres documentos académicos reales (NO crees filas vacías sin "acreditacion" cuando solo estés leyendo el TDR).
    - SI SE ADJUNTÓ REPORTE DE SUNEDU / MINEDU:
      * En "requisitosTdr.detalleSuneduMinedu", resume los niveles obtenidos con sus fechas exactas (Egresado, Bachiller, Titulado).
@@ -2496,6 +2497,25 @@ CRITERIOS EXACTOS DEL TDR YA LEÍDOS PARA DECIDIR EXPERIENCIA GENERAL vs ESPECÍ
       (fa) => parseFirstPageNum(cleanPagePdfValue(fa.paginaPdf)) > 1
     );
 
+    const degreeLevel = (text: string): number => {
+      const t = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+      if (/\b(titulo|profesional) tecnic|\btecnico\b/.test(t)) return 2;
+      if (/\b(titulo profesional|titulad|titulo de|licenciad)/.test(t)) return 4;
+      if (/\b(bachiller|grado academico)/.test(t)) return 3;
+      if (/\begresad/.test(t)) return 1;
+      return 0;
+    };
+    const tdrLevel = degreeLevel(exactTdrFormacion);
+    const formacionScore = (fa: { acreditacion: string; paginaPdf: string; cumpleTdr: boolean }) => {
+      const level = degreeLevel(fa.acreditacion);
+      return (
+        (fa.cumpleTdr ? 1000 : 0) +
+        (tdrLevel > 0 && level === tdrLevel ? 100 : 0) +
+        level * 10 +
+        (fa.paginaPdf ? 1 : 0)
+      );
+    };
+
     const seenFormKeys = new Set<string>();
     const hallazgosFormacion = nonEmptyFormacion
       .filter((fa) => {
@@ -2522,7 +2542,11 @@ CRITERIOS EXACTOS DEL TDR YA LEÍDOS PARA DECIDIR EXPERIENCIA GENERAL vs ESPECÍ
           detalleIa: fa.detalleIa || '',
         };
       })
-      .sort((a, b) => parseFirstPageNum(a.paginaPdf) - parseFirstPageNum(b.paginaPdf));
+      .sort((a, b) => {
+        const diff = formacionScore(b) - formacionScore(a);
+        return diff !== 0 ? diff : parseFirstPageNum(a.paginaPdf) - parseFirstPageNum(b.paginaPdf);
+      })
+      .slice(0, 1);
 
     // Deterministically complement Formación Académica acreditacion with additional SUNEDU/MINEDU data (Egresado, Bachiller, Titulado) while strictly preserving CV folio/page
     const rawSunedu = mergedResult.requisitosTdr.detalleSuneduMinedu.trim().toUpperCase();
