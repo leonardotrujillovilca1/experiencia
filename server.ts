@@ -14,8 +14,77 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
-const GEMINI_STRONG_MODEL = process.env.GEMINI_STRONG_MODEL || 'gemini-4-hydrogen';
-const GEMINI_FAST_MODEL = process.env.GEMINI_FAST_MODEL || 'gemini-3.5-flash-lite';
+// Free-tier quotas are per model, so each role walks a chain of models and
+// skips to the next one when a model runs out of quota or is unavailable.
+function parseModelList(value: string | undefined, fallback: string[]): string[] {
+  const list = (value || '')
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : fallback;
+}
+const GEMINI_STRONG_MODELS = parseModelList(process.env.GEMINI_STRONG_MODELS, [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-carbon',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+]);
+const GEMINI_FAST_MODELS = parseModelList(process.env.GEMINI_FAST_MODELS, [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-carbon',
+]);
+const modelUnavailableUntil = new Map<string, number>();
+
+function parseRetryDelayMs(msg: string): number | null {
+  const delay = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (delay) return Number(delay[1]) * 1000;
+  const human = msg.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/i);
+  if (human && (human[1] || human[2] || human[3])) {
+    return (
+      (Number(human[1] || 0) * 3600 + Number(human[2] || 0) * 60 + Number(human[3] || 0)) * 1000
+    );
+  }
+  return null;
+}
+
+function modelSkipDurationMs(msg: string): number | null {
+  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota')) {
+    const retryMs = parseRetryDelayMs(msg);
+    if (isDailyQuotaError(msg)) return retryMs ?? 60 * 60 * 1000;
+    return Math.max(15000, retryMs ?? 60000);
+  }
+  if (
+    msg.includes('NOT_FOUND') ||
+    msg.includes('"code":404') ||
+    msg.includes('no longer available') ||
+    msg.includes('not supported for generateContent')
+  ) {
+    return 24 * 60 * 60 * 1000;
+  }
+  if (
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('overloaded') ||
+    msg.includes('high demand')
+  ) {
+    return 30000;
+  }
+  return null;
+}
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -753,13 +822,53 @@ async function generateContentResilient(
       }
     }
 
-    return ai.models.generateContent({
-      model: model === 'gemini-4-hydrogen' ? GEMINI_STRONG_MODEL : GEMINI_FAST_MODEL,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      contents: params.contents as any,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      config: configCopy as any,
-    });
+    const chain = model === 'gemini-4-hydrogen' ? GEMINI_STRONG_MODELS : GEMINI_FAST_MODELS;
+    const now = Date.now();
+    let candidates = chain.filter((m) => (modelUnavailableUntil.get(m) ?? 0) <= now);
+    if (candidates.length === 0) {
+      candidates = [...chain]
+        .sort((a, b) => (modelUnavailableUntil.get(a) ?? 0) - (modelUnavailableUntil.get(b) ?? 0))
+        .slice(0, 1);
+    }
+
+    let lastModelErr: unknown;
+    for (let c = 0; c < candidates.length; c++) {
+      const candidate = candidates[c];
+      if (c > 0) await acquireGeminiDispatchSlot(onRetryStatus);
+      const send = (config: Record<string, unknown>) =>
+        ai.models.generateContent({
+          model: candidate,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          contents: params.contents as any,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          config: config as any,
+        });
+      try {
+        try {
+          return await send(configCopy);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (configCopy.thinkingConfig && /INVALID_ARGUMENT/.test(msg) && /thinking/i.test(msg)) {
+            const { thinkingConfig: _omit, ...withoutThinking } = configCopy;
+            return await send(withoutThinking);
+          }
+          throw err;
+        }
+      } catch (err: unknown) {
+        lastModelErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const skipMs = modelSkipDurationMs(msg);
+        if (skipMs === null) throw err;
+        modelUnavailableUntil.set(candidate, Date.now() + skipMs);
+        console.warn(
+          `Modelo ${candidate} no disponible por ${Math.round(skipMs / 1000)}s; probando el siguiente.`
+        );
+        if (c < candidates.length - 1) {
+          onRetryStatus?.(`Modelo ${candidate} sin cupo; cambiando a otro modelo gratuito...`);
+        }
+      }
+    }
+    throw lastModelErr;
   };
 
   let lastErr: unknown;
