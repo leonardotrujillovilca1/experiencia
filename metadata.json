@@ -1,0 +1,6 @@
+{
+  "name": "Generador de Cuadro de Experiencia TDR",
+  "description": "Sistema de extracción documental (CV, Consulta RUC, Formatos, TDR) y generación exacta en Excel y PDF final para cuadros de experiencia.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
