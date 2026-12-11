@@ -48,6 +48,8 @@ const GEMINI_FAST_MODELS = parseModelList(process.env.GEMINI_FAST_MODELS, [
   'gemini-4-carbon',
 ]);
 const modelUnavailableUntil = new Map<string, number>();
+const GEMINI_REQUEST_TIMEOUT_MS = Number(process.env.GEMINI_REQUEST_TIMEOUT_MS || 180000);
+const GEMINI_CONCURRENCY = Math.max(1, Number(process.env.GEMINI_CONCURRENCY || 2));
 let discoveredGeminiModels: string[] = [];
 
 const NON_TEXT_MODEL_PATTERN =
@@ -126,7 +128,8 @@ function modelSkipDurationMs(msg: string): number | null {
     msg.includes('503') ||
     msg.includes('UNAVAILABLE') ||
     msg.includes('overloaded') ||
-    msg.includes('high demand')
+    msg.includes('high demand') ||
+    /abort|timed? ?out/i.test(msg)
   ) {
     return 30000;
   }
@@ -691,6 +694,7 @@ function getGeminiClient(): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: GEMINI_REQUEST_TIMEOUT_MS,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -750,7 +754,7 @@ let lastGeminiCallAt = 0;
 let rateLimitCooldownUntil = 0;
 let hydrogenDailyExhaustedUntil = 0;
 let liteDailyExhaustedUntil = 0;
-const MIN_CALL_SPACING_MS = 1500;
+const MIN_CALL_SPACING_MS = 400;
 let geminiDispatchGate: Promise<void> = Promise.resolve();
 
 function acquireGeminiDispatchSlot(
@@ -893,9 +897,12 @@ async function generateContentResilient(
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           config: config as any,
         });
+      const startedAt = Date.now();
       try {
         try {
-          return await send(configCopy);
+          const resp = await send(configCopy);
+          console.log(`Gemini ${candidate} respondió en ${Date.now() - startedAt} ms`);
+          return resp;
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           if (configCopy.thinkingConfig && /INVALID_ARGUMENT/.test(msg) && /thinking/i.test(msg)) {
@@ -911,7 +918,7 @@ async function generateContentResilient(
         if (skipMs === null) throw err;
         modelUnavailableUntil.set(candidate, Date.now() + skipMs);
         console.warn(
-          `Modelo ${candidate} no disponible por ${Math.round(skipMs / 1000)}s; probando el siguiente.`
+          `Modelo ${candidate} falló tras ${Date.now() - startedAt} ms; se omite por ${Math.round(skipMs / 1000)}s.`
         );
         if (c < candidates.length - 1) {
           onRetryStatus?.(`Modelo ${candidate} sin cupo; cambiando a otro modelo gratuito...`);
@@ -2028,7 +2035,7 @@ ${extraContext}`;
           stage1Groups.map((grp) => () =>
             runSegmentGroupWithSplitFallback(grp, s1Instruction, ThinkingLevel.LOW, true)
           ),
-          2
+          GEMINI_CONCURRENCY
         );
         const ignoreFormacion = !stage1HasCv && cvSegments.length > 0;
         for (const list of s1Results) {
@@ -2092,7 +2099,7 @@ CRITERIOS EXACTOS DEL TDR YA LEÍDOS PARA DECIDIR EXPERIENCIA GENERAL vs ESPECÍ
             );
             return res;
           }),
-          2
+          GEMINI_CONCURRENCY
         );
         for (const list of s2Results) {
           for (const item of list) {
